@@ -1,0 +1,310 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+local camera = workspace.CurrentCamera
+
+local PULL_RADIUS = 10000
+local PULL_SPEED = 199
+local THROW_FORCE = 5000
+local MAX_PARTS = 5000
+local COOLDOWN = 1.5
+
+local equipped = false
+local collectedParts = {}
+local cooldowns = {}
+local pullConn = nil
+local uiGui = nil
+local tool = nil
+local handle = nil
+
+local function trySetSimulationRadius(radius)
+	if typeof(setsimulationradius) == "function" then
+		pcall(setsimulationradius, radius, radius)
+	end
+	if typeof(sethiddenproperty) == "function" then
+		pcall(sethiddenproperty, player, "SimulationRadius", radius)
+		pcall(sethiddenproperty, player, "MaxSimulationRadius", radius)
+	end
+end
+
+local function isValidPart(part, char)
+	if not part:IsA("BasePart") then return false end
+	if part.Anchored then return false end
+	if char and part:IsDescendantOf(char) then return false end
+	if tool and part:IsDescendantOf(tool) then return false end
+	if part.Parent and part.Parent:FindFirstChildOfClass("Humanoid") then return false end
+
+	local cd = cooldowns[part]
+	if cd and (os.clock() - cd) < COOLDOWN then
+		return false
+	end
+	return true
+end
+
+local function stopPull()
+	if pullConn then
+		pullConn:Disconnect()
+		pullConn = nil
+	end
+	for _, part in ipairs(collectedParts) do
+		if part and part.Parent then
+			pcall(function()
+				part.CanCollide = true
+			end)
+		end
+	end
+	table.clear(collectedParts)
+end
+
+local function throwParts(targetPosition)
+	if not equipped or typeof(targetPosition) ~= "Vector3" then return end
+
+	local toThrow = table.clone(collectedParts)
+	table.clear(collectedParts)
+
+	for _, part in ipairs(toThrow) do
+		if part and part.Parent and not part.Anchored then
+			cooldowns[part] = os.clock()
+			pcall(function()
+				part.CanCollide = true
+				local dir = targetPosition - part.Position
+				if dir.Magnitude > 0.001 then
+					part.AssemblyLinearVelocity = dir.Unit * THROW_FORCE + Vector3.new(0, 25, 0)
+				end
+			end)
+		end
+	end
+end
+
+local function removeUI()
+	if uiGui then
+		uiGui:Destroy()
+		uiGui = nil
+	end
+end
+
+local function createUI()
+	removeUI()
+
+	local playerGui = player:WaitForChild("PlayerGui")
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "MagnetToolGui"
+	gui.ResetOnSpawn = false
+	gui.Parent = playerGui
+
+	local panel = Instance.new("Frame")
+	panel.Size = UDim2.new(0, 210, 0, 118)
+	panel.Position = UDim2.new(0, 16, 0.5, -59)
+	panel.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+	panel.BorderSizePixel = 0
+	panel.Active = true
+	panel.Draggable = true
+	panel.Parent = gui
+
+	local pCorner = Instance.new("UICorner")
+	pCorner.CornerRadius = UDim.new(0, 10)
+	pCorner.Parent = panel
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -16, 0, 24)
+	title.Position = UDim2.new(0, 8, 0, 4)
+	title.BackgroundTransparency = 1
+	title.Text = "Powerful Magnet Settings"
+	title.TextColor3 = Color3.fromRGB(255, 255, 255)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = panel
+
+	local function makeInputRow(labelText, defaultVal, yPos, onApply)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(0, 72, 0, 28)
+		lbl.Position = UDim2.new(0, 8, 0, yPos)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = labelText
+		lbl.TextColor3 = Color3.fromRGB(210, 215, 225)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = panel
+
+		local box = Instance.new("TextBox")
+		box.Size = UDim2.new(0, 74, 0, 28)
+		box.Position = UDim2.new(0, 82, 0, yPos)
+		box.BackgroundColor3 = Color3.fromRGB(40, 44, 54)
+		box.TextColor3 = Color3.fromRGB(255, 255, 255)
+		box.Font = Enum.Font.GothamMedium
+		box.TextSize = 12
+		box.Text = tostring(defaultVal)
+		box.ClearTextOnFocus = false
+		box.Parent = panel
+
+		local bCorner = Instance.new("UICorner")
+		bCorner.CornerRadius = UDim.new(0, 6)
+		bCorner.Parent = box
+
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(0, 38, 0, 28)
+		btn.Position = UDim2.new(0, 162, 0, yPos)
+		btn.BackgroundColor3 = Color3.fromRGB(0, 145, 230)
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 11
+		btn.Text = "OK"
+		btn.Parent = panel
+
+		local btnCorner = Instance.new("UICorner")
+		btnCorner.CornerRadius = UDim.new(0, 6)
+		btnCorner.Parent = btn
+
+		btn.Activated:Connect(function()
+			local num = tonumber(box.Text)
+			if num and num > 0 then
+				onApply(num)
+			else
+				box.Text = tostring(defaultVal)
+			end
+		end)
+	end
+
+	makeInputRow("Radius:", PULL_RADIUS, 34, function(val)
+		PULL_RADIUS = val
+	end)
+
+	makeInputRow("Speed:", PULL_SPEED, 72, function(val)
+		PULL_SPEED = val
+	end)
+
+	if UserInputService.TouchEnabled then
+		local throwBtn = Instance.new("TextButton")
+		throwBtn.Size = UDim2.new(0, 124, 0, 50)
+		throwBtn.Position = UDim2.new(1, -144, 1, -124)
+		throwBtn.BackgroundColor3 = Color3.fromRGB(215, 55, 55)
+		throwBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		throwBtn.Font = Enum.Font.GothamBold
+		throwBtn.TextSize = 20
+		throwBtn.Text = "Fling"
+		throwBtn.Parent = gui
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 10)
+		corner.Parent = throwBtn
+
+		throwBtn.Activated:Connect(function()
+			local targetPos = camera.CFrame.Position + camera.CFrame.LookVector * 120
+			throwParts(targetPos)
+		end)
+	end
+
+	uiGui = gui
+end
+
+local function buildTool()
+	if tool then
+		pcall(function() tool:Destroy() end)
+	end
+
+	local newTool = Instance.new("Tool")
+	newTool.Name = "MagnetTool"
+	newTool.RequiresHandle = true
+	newTool.CanBeDropped = true
+
+	local newHandle = Instance.new("Part")
+	newHandle.Name = "Handle"
+	newHandle.Size = Vector3.new(0.8, 0.8, 0.8)
+	newHandle.Material = Enum.Material.Neon
+	newHandle.Color = Color3.fromRGB(0, 170, 255)
+	newHandle.CanCollide = false
+	newHandle.Massless = true
+	newHandle.Parent = newTool
+
+	newTool.Equipped:Connect(function()
+		equipped = true
+		createUI()
+
+		if pullConn then pullConn:Disconnect() end
+		pullConn = RunService.Heartbeat:Connect(function()
+			if not equipped or not handle or not handle.Parent then return end
+			trySetSimulationRadius(math.max(1000, PULL_RADIUS))
+
+			local char = player.Character
+			local ok, parts = pcall(function()
+				return workspace:GetPartBoundsInRadius(handle.Position, PULL_RADIUS)
+			end)
+			if not ok or not parts then return end
+
+			for _, part in ipairs(parts) do
+				if #collectedParts >= MAX_PARTS then break end
+				if not table.find(collectedParts, part) and isValidPart(part, char) then
+					table.insert(collectedParts, part)
+					pcall(function()
+						part.CanCollide = false
+					end)
+				end
+			end
+
+			for i = #collectedParts, 1, -1 do
+				local part = collectedParts[i]
+				if not part or not part.Parent or part.Anchored then
+					table.remove(collectedParts, i)
+				else
+					local toHandle = handle.Position - part.Position
+					local dist = toHandle.Magnitude
+					pcall(function()
+						if dist > 2 then
+							local speed = math.clamp(dist * (PULL_SPEED / 10), 12, PULL_SPEED)
+							part.AssemblyLinearVelocity = toHandle.Unit * speed
+						else
+							part.AssemblyLinearVelocity = toHandle * (PULL_SPEED / 12)
+						end
+					end)
+				end
+			end
+		end)
+	end)
+
+	newTool.Unequipped:Connect(function()
+		equipped = false
+		stopPull()
+		removeUI()
+	end)
+
+	newTool.Activated:Connect(function()
+		if UserInputService.MouseEnabled and mouse and mouse.Hit then
+			throwParts(mouse.Hit.Position)
+		end
+	end)
+
+	tool = newTool
+	handle = newHandle
+	return newTool
+end
+
+local function giveToolToBackpack()
+	local backpack = player:WaitForChild("Backpack")
+	local char = player.Character
+
+	if tool and tool.Parent then
+		if char and tool.Parent == char then
+			return
+		end
+		tool.Parent = backpack
+		return
+	end
+
+	local created = buildTool()
+	created.Parent = backpack
+end
+
+player.CharacterAdded:Connect(function()
+	equipped = false
+	stopPull()
+	removeUI()
+	task.wait(0.2)
+	giveToolToBackpack()
+end)
+
+giveToolToBackpack()
