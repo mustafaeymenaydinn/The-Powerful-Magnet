@@ -6,42 +6,83 @@ local player = Players.LocalPlayer
 local mouse = player:GetMouse()
 local camera = workspace.CurrentCamera
 
-local PULL_RADIUS = 10000
+local PULL_RADIUS = 500
 local PULL_SPEED = 199
 local THROW_FORCE = 5000
-local MAX_PARTS = 5000
+local MAX_PARTS = 500
 local COOLDOWN = 1.5
+local SCAN_INTERVAL = 0.25
+local MAX_ADD_PER_SCAN = 120
 
 local equipped = false
 local collectedParts = {}
+local collectedSet = {}
 local cooldowns = {}
 local pullConn = nil
 local uiGui = nil
 local tool = nil
 local handle = nil
+local lastScan = 0
+local lastSimSet = 0
 
-local function trySetSimulationRadius(radius)
-	if typeof(setsimulationradius) == "function" then
-		pcall(setsimulationradius, radius, radius)
-	end
-	if typeof(sethiddenproperty) == "function" then
-		pcall(sethiddenproperty, player, "SimulationRadius", radius)
-		pcall(sethiddenproperty, player, "MaxSimulationRadius", radius)
+local overlapParams = OverlapParams.new()
+overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function updateFilterInstances(char)
+	if char and tool then
+		overlapParams.FilterDescendantsInstances = { char, tool }
+	elseif char then
+		overlapParams.FilterDescendantsInstances = { char }
+	elseif tool then
+		overlapParams.FilterDescendantsInstances = { tool }
+	else
+		overlapParams.FilterDescendantsInstances = {}
 	end
 end
 
-local function isValidPart(part, char)
+local function trySetSimulationRadius(radius)
+	local now = os.clock()
+	if (now - lastSimSet) < 1 then return end
+	lastSimSet = now
+
+	local clamped = math.clamp(radius, 250, 2000)
+	if typeof(setsimulationradius) == "function" then
+		pcall(setsimulationradius, clamped, clamped)
+	end
+	if typeof(sethiddenproperty) == "function" then
+		pcall(sethiddenproperty, player, "SimulationRadius", clamped)
+		pcall(sethiddenproperty, player, "MaxSimulationRadius", clamped)
+	end
+end
+
+local function isValidPart(part, char, now)
 	if not part:IsA("BasePart") then return false end
 	if part.Anchored then return false end
 	if char and part:IsDescendantOf(char) then return false end
 	if tool and part:IsDescendantOf(tool) then return false end
-	if part.Parent and part.Parent:FindFirstChildOfClass("Humanoid") then return false end
+
+	local parent = part.Parent
+	if parent and parent:FindFirstChildOfClass("Humanoid") then return false end
 
 	local cd = cooldowns[part]
-	if cd and (os.clock() - cd) < COOLDOWN then
+	if cd and (now - cd) < COOLDOWN then
 		return false
 	end
 	return true
+end
+
+local function trimCollectedToMax()
+	if #collectedParts <= MAX_PARTS then return end
+	for i = #collectedParts, MAX_PARTS + 1, -1 do
+		local part = collectedParts[i]
+		collectedSet[part] = nil
+		if part and part.Parent then
+			pcall(function()
+				part.CanCollide = true
+			end)
+		end
+		table.remove(collectedParts, i)
+	end
 end
 
 local function stopPull()
@@ -57,6 +98,7 @@ local function stopPull()
 		end
 	end
 	table.clear(collectedParts)
+	table.clear(collectedSet)
 end
 
 local function throwParts(targetPosition)
@@ -64,15 +106,20 @@ local function throwParts(targetPosition)
 
 	local toThrow = table.clone(collectedParts)
 	table.clear(collectedParts)
+	table.clear(collectedSet)
+
+	local now = os.clock()
+	local upOffset = Vector3.new(0, 25, 0)
 
 	for _, part in ipairs(toThrow) do
 		if part and part.Parent and not part.Anchored then
-			cooldowns[part] = os.clock()
+			cooldowns[part] = now
+			local dir = targetPosition - part.Position
+			local mag = dir.Magnitude
 			pcall(function()
 				part.CanCollide = true
-				local dir = targetPosition - part.Position
-				if dir.Magnitude > 0.001 then
-					part.AssemblyLinearVelocity = dir.Unit * THROW_FORCE + Vector3.new(0, 25, 0)
+				if mag > 0.001 then
+					part.AssemblyLinearVelocity = (dir / mag) * THROW_FORCE + upOffset
 				end
 			end)
 		end
@@ -223,43 +270,71 @@ local function buildTool()
 
 	newTool.Equipped:Connect(function()
 		equipped = true
+		lastScan = 0
 		createUI()
 
 		if pullConn then pullConn:Disconnect() end
 		pullConn = RunService.Heartbeat:Connect(function()
 			if not equipped or not handle or not handle.Parent then return end
-			trySetSimulationRadius(math.max(1000, PULL_RADIUS))
 
+			local now = os.clock()
 			local char = player.Character
-			local ok, parts = pcall(function()
-				return workspace:GetPartBoundsInRadius(handle.Position, PULL_RADIUS)
-			end)
-			if not ok or not parts then return end
 
-			for _, part in ipairs(parts) do
-				if #collectedParts >= MAX_PARTS then break end
-				if not table.find(collectedParts, part) and isValidPart(part, char) then
-					table.insert(collectedParts, part)
-					pcall(function()
-						part.CanCollide = false
-					end)
+			trySetSimulationRadius(PULL_RADIUS * 2)
+
+			if (now - lastScan) >= SCAN_INTERVAL and #collectedParts < MAX_PARTS then
+				lastScan = now
+				updateFilterInstances(char)
+
+				local ok, parts = pcall(function()
+					return workspace:GetPartBoundsInRadius(handle.Position, PULL_RADIUS, overlapParams)
+				end)
+
+				if ok and parts then
+					local added = 0
+					for _, part in ipairs(parts) do
+						if #collectedParts >= MAX_PARTS or added >= MAX_ADD_PER_SCAN then break end
+						if not collectedSet[part] and isValidPart(part, char, now) then
+							collectedSet[part] = true
+							table.insert(collectedParts, part)
+							pcall(function()
+								part.CanCollide = false
+							end)
+							added += 1
+						end
+					end
 				end
 			end
+
+			trimCollectedToMax()
+
+			local handlePos = handle.Position
+			local speedFactor = PULL_SPEED / 10
+			local closeFactor = PULL_SPEED / 12
 
 			for i = #collectedParts, 1, -1 do
 				local part = collectedParts[i]
 				if not part or not part.Parent or part.Anchored then
+					collectedSet[part] = nil
 					table.remove(collectedParts, i)
 				else
-					local toHandle = handle.Position - part.Position
+					local toHandle = handlePos - part.Position
 					local dist = toHandle.Magnitude
-					pcall(function()
-						if dist > 2 then
-							local speed = math.clamp(dist * (PULL_SPEED / 10), 12, PULL_SPEED)
-							part.AssemblyLinearVelocity = toHandle.Unit * speed
-						else
-							part.AssemblyLinearVelocity = toHandle * (PULL_SPEED / 12)
+					local vel
+					if dist > 2 then
+						local speed = dist * speedFactor
+						if speed < 12 then
+							speed = 12
+						elseif speed > PULL_SPEED then
+							speed = PULL_SPEED
 						end
+						vel = (toHandle / dist) * speed
+					else
+						vel = toHandle * closeFactor
+					end
+
+					pcall(function()
+						part.AssemblyLinearVelocity = vel
 					end)
 				end
 			end
